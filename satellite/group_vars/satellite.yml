@@ -1,0 +1,31 @@
+---
+# FQDN the certificate is issued for (must be in the cert SAN)
+sat_fqdn: "{{ inventory_hostname }}"
+
+# Directory on the controller holding the pre-created certificate files
+# (relative to the playbook dir, or absolute). Override with -e sat_cert_src_dir=...
+# Encrypt the key with: ansible-vault encrypt <dir>/satellite_cert_key.pem
+sat_cert_src_dir: files
+sat_cert_src: "{{ sat_cert_src_dir }}/satellite_cert.pem"
+sat_key_src: "{{ sat_cert_src_dir }}/satellite_cert_key.pem"
+sat_ca_bundle_src: "{{ sat_cert_src_dir }}/ca_cert_bundle.pem"
+
+# Where the files are placed on the Satellite Server
+sat_cert_dir: /root/satellite_cert
+
+# Rotate when the live cert expires in fewer than this many days
+rotation_threshold_days: 30
+
+# Rotate regardless of the remaining validity
+sat_force_rotation: false
+
+# Set true only if the signing CA itself changed (adds --certs-update-server-ca).
+# Capsules and registered hosts must then re-trust the new CA.
+sat_ca_changed: false
+
+# Take an offline backup (stops services) before rotating
+sat_run_backup: false
+sat_backup_dir: /var/backup/satellite
+
+# Max seconds to wait for satellite-installer / backup to finish
+sat_installer_timeout: 2400

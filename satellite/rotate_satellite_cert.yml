@@ -1,0 +1,220 @@
+---
+- name: Rotate custom TLS certificate on Satellite Server
+  hosts: satellite
+  become: true
+  gather_facts: false
+
+  tasks:
+    # ------------------------------------------------------------------
+    # 1. Check the live certificate
+    # ------------------------------------------------------------------
+    - name: Get current certificate from Satellite
+      community.crypto.get_certificate:
+        host: "{{ sat_fqdn }}"
+        port: 443
+      register: current_cert
+      delegate_to: localhost
+      become: false
+      failed_when: false
+
+    - name: Calculate days until expiration
+      ansible.builtin.set_fact:
+        days_remaining: "{{ ((current_cert.not_after | to_datetime('%Y%m%d%H%M%SZ')) - now(utc=True)).days }}"
+      when: current_cert.not_after is defined
+
+    - name: Set rotation needed flag
+      ansible.builtin.set_fact:
+        needs_rotation: >-
+          {{ (sat_force_rotation | bool)
+             or (current_cert.not_after is not defined)
+             or ((days_remaining | default(0) | int) < (rotation_threshold_days | int)) }}
+
+    - name: Display current certificate status
+      ansible.builtin.debug:
+        msg: |
+          Satellite: {{ sat_fqdn }}
+          Issuer: {{ current_cert.issuer.organizationName | default(current_cert.issuer.commonName | default('Unknown')) }}
+          Serial: {{ current_cert.serial_number | default('N/A') }}
+          Expires: {{ current_cert.not_after | default('N/A') }}
+          Days remaining: {{ days_remaining | default('N/A') }}
+          Status: {{ 'NEEDS ROTATION' if needs_rotation | bool else 'OK' }}
+
+    - name: Stop here if rotation is not needed
+      ansible.builtin.meta: end_host
+      when: not needs_rotation | bool
+
+    # ------------------------------------------------------------------
+    # 2. Sanity-check the new certificate on the controller
+    # ------------------------------------------------------------------
+    - name: Read new certificate details
+      community.crypto.x509_certificate_info:
+        path: "{{ sat_cert_src }}"
+      register: new_cert
+      delegate_to: localhost
+      become: false
+
+    - name: Verify new certificate matches this Satellite and is newer
+      ansible.builtin.assert:
+        that:
+          - ('DNS:' ~ sat_fqdn) in (new_cert.subject_alt_name | default([]))
+          - not new_cert.expired
+          - current_cert.not_after is not defined or
+            (new_cert.not_after | to_datetime('%Y%m%d%H%M%SZ')) > (current_cert.not_after | to_datetime('%Y%m%d%H%M%SZ'))
+        fail_msg: >-
+          New certificate is not valid for {{ sat_fqdn }}, is expired, or does not
+          expire later than the current one (SAN: {{ new_cert.subject_alt_name | default([]) }},
+          not_after: {{ new_cert.not_after }}).
+
+    # ------------------------------------------------------------------
+    # 3. Pre-flight health check and optional backup
+    # ------------------------------------------------------------------
+    - name: Check Satellite services are healthy
+      ansible.builtin.command:
+        argv: [satellite-maintain, health, check, --label, services-up, -y]
+      changed_when: false
+      check_mode: false
+
+    - name: Take offline backup (stops services)
+      ansible.builtin.command:
+        argv: [satellite-maintain, backup, offline, -y, "{{ sat_backup_dir }}"]
+      async: "{{ sat_installer_timeout | int }}"
+      poll: 30
+      changed_when: true
+      when:
+        - sat_run_backup | bool
+        - not ansible_check_mode
+
+    # ------------------------------------------------------------------
+    # 4. Stage certificate files on the Satellite
+    # ------------------------------------------------------------------
+    - name: Create certificate staging directory
+      ansible.builtin.file:
+        path: "{{ sat_cert_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+
+    - name: Copy server certificate and CA bundle
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ sat_cert_dir }}/{{ item.dest }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop:
+        - { src: "{{ sat_cert_src }}", dest: satellite_cert.pem }
+        - { src: "{{ sat_ca_bundle_src }}", dest: ca_cert_bundle.pem }
+      loop_control:
+        label: "{{ item.dest }}"
+
+    - name: Copy server private key
+      ansible.builtin.copy:
+        src: "{{ sat_key_src }}"
+        dest: "{{ sat_cert_dir }}/satellite_cert_key.pem"
+        owner: root
+        group: root
+        mode: '0600'
+      no_log: true
+
+    # ------------------------------------------------------------------
+    # 5. Validate with katello-certs-check
+    # ------------------------------------------------------------------
+    - name: Validate certificate, key and CA bundle
+      ansible.builtin.command:
+        argv:
+          - katello-certs-check
+          - -c
+          - "{{ sat_cert_dir }}/satellite_cert.pem"
+          - -k
+          - "{{ sat_cert_dir }}/satellite_cert_key.pem"
+          - -b
+          - "{{ sat_cert_dir }}/ca_cert_bundle.pem"
+      register: certs_check
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Fail if katello-certs-check reported problems
+      ansible.builtin.fail:
+        msg: "{{ certs_check.stdout_lines + certs_check.stderr_lines }}"
+      when: certs_check.rc != 0
+
+    # ------------------------------------------------------------------
+    # 6. Deploy with satellite-installer
+    # ------------------------------------------------------------------
+    - name: Deploy renewed Satellite server certificate
+      ansible.builtin.command:
+        argv: "{{ installer_args + (['--certs-update-server-ca'] if sat_ca_changed | bool else []) }}"
+      vars:
+        installer_args:
+          - satellite-installer
+          - --certs-server-cert
+          - "{{ sat_cert_dir }}/satellite_cert.pem"
+          - --certs-server-key
+          - "{{ sat_cert_dir }}/satellite_cert_key.pem"
+          - --certs-server-ca-cert
+          - "{{ sat_cert_dir }}/ca_cert_bundle.pem"
+          - --certs-update-server
+      environment:
+        LANG: en_US.UTF-8
+        LC_ALL: en_US.UTF-8
+      async: "{{ sat_installer_timeout | int }}"
+      poll: 30
+      changed_when: true
+      when: not ansible_check_mode
+
+    # ------------------------------------------------------------------
+    # 7. Post-deployment verification
+    # ------------------------------------------------------------------
+    - name: Post-deploy verification
+      when: not ansible_check_mode
+      block:
+        - name: Wait for Satellite API to respond
+          ansible.builtin.uri:
+            url: "https://{{ sat_fqdn }}/api/ping"
+            validate_certs: false
+            status_code: 200
+          register: api_ping
+          until: api_ping.status == 200
+          retries: 20
+          delay: 15
+          delegate_to: localhost
+          become: false
+
+        - name: Get deployed certificate from Satellite
+          community.crypto.get_certificate:
+            host: "{{ sat_fqdn }}"
+            port: 443
+          register: deployed_cert
+          delegate_to: localhost
+          become: false
+
+        - name: Verify Satellite is serving the new certificate
+          ansible.builtin.assert:
+            that:
+              - deployed_cert.serial_number == new_cert.serial_number
+            fail_msg: >-
+              Satellite is serving serial {{ deployed_cert.serial_number }},
+              expected {{ new_cert.serial_number }}.
+
+        - name: Check Satellite service status
+          ansible.builtin.command:
+            argv: [satellite-maintain, service, status, --brief]
+          changed_when: false
+
+        - name: Report rotation result
+          ansible.builtin.debug:
+            msg: |
+              Certificate rotated on {{ sat_fqdn }}
+              Old serial: {{ current_cert.serial_number | default('N/A') }}  expires {{ current_cert.not_after | default('N/A') }}
+              New serial: {{ deployed_cert.serial_number }}  expires {{ deployed_cert.not_after }}
+              New issuer: {{ deployed_cert.issuer.organizationName | default(deployed_cert.issuer.commonName | default('Unknown')) }}
+
+        - name: Warn that clients must trust the new CA
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: the CA changed. Capsules and registered hosts must re-trust it,
+              e.g. reinstall http://{{ sat_fqdn }}/pub/katello-ca-consumer-latest.noarch.rpm
+              on clients and redeploy Capsule certificates.
+          when: sat_ca_changed | bool
