@@ -1,6 +1,6 @@
 ---
 - name: Install and configure Splunk Universal Forwarder on RHEL 9
-  hosts: managed_node
+  hosts: rhel9.sdunne.net
   become: true
 
   vars:

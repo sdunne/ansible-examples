@@ -1,6 +1,6 @@
 ---
 - name: Configure the target host for splunk and eda
-  hosts: managed_node
+  hosts: rhel9.sdunne.net
 
   tasks:
     - name: Install firewalld and auditd
